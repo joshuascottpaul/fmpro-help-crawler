@@ -1,0 +1,253 @@
+'use strict';
+const { PlaywrightCrawler, Configuration } = require('crawlee');
+const fs = require('fs');
+const path = require('path');
+const readline = require('readline');
+const { urlToFilePath } = require('./utils');
+
+const LOG_FILE = path.join(__dirname, 'crawl-log.csv');
+
+const args = process.argv.slice(2);
+
+if (args.includes('--help')) {
+    console.log(`
+Usage: npm start [-- options]
+
+  --pick-site        Interactively choose one or more Claris help sites to crawl
+  --site SLUG[,...]  Crawl specific site(s) by slug, e.g. --site pro-help,server-help
+  --fresh            Wipe each site's storage and output, then start from scratch
+  --html             Also save pages as HTML (.html)
+  --max-requests N   Stop after N pages (per site)
+  --concurrency N    Parallel browser tabs (default: 5)
+  --output-dir DIR   Directory to save pages (default: ./output)
+  --help             Show this help
+
+Pages are saved as plain text (.txt) by default.
+
+Examples:
+  npm start
+  npm start -- --pick-site
+  npm start -- --site pro-help
+  npm start -- --site pro-help,server-help --fresh
+  npm start -- --pick-site --fresh --max-requests 50
+  npm start -- --html
+`);
+    process.exit(0);
+}
+
+function getIntArg(name, fallback) {
+    const i = args.indexOf(name);
+    if (i === -1) return fallback;
+    const v = parseInt(args[i + 1], 10);
+    if (isNaN(v)) { console.error(`${name} requires a number`); process.exit(1); }
+    return v;
+}
+
+function getStrArg(name) {
+    const i = args.indexOf(name);
+    return i === -1 ? null : args[i + 1] ?? null;
+}
+
+// Parse "1,2,4-6" into [1,2,4,5,6] (1-based)
+function parseSelection(input, max) {
+    const nums = new Set();
+    for (const part of input.split(',')) {
+        const range = part.trim().match(/^(\d+)(?:-(\d+))?$/);
+        if (!range) return null;
+        const lo = parseInt(range[1], 10);
+        const hi = range[2] ? parseInt(range[2], 10) : lo;
+        if (lo < 1 || hi > max || lo > hi) return null;
+        for (let n = lo; n <= hi; n++) nums.add(n);
+    }
+    return [...nums].sort((a, b) => a - b);
+}
+
+let fresh = args.includes('--fresh');
+const pickSite = args.includes('--pick-site');
+const siteArg = getStrArg('--site');
+let saveTxt = true;
+let saveHtml = args.includes('--html');
+if (args.includes('--txt')) saveTxt = true;
+const maxRequests = getIntArg('--max-requests', undefined);
+let concurrency = getIntArg('--concurrency', 5);
+const outputDirArg = args.indexOf('--output-dir');
+const OUTPUT_DIR = outputDirArg !== -1 ? path.resolve(args[outputDirArg + 1]) : path.join(__dirname, 'output');
+
+const KNOWN_FLAGS = new Set(['--fresh', '--pick-site', '--site', '--txt', '--html', '--help', '--max-requests', '--concurrency', '--output-dir']);
+const unknown = args.filter((a, i) => a.startsWith('--') && !KNOWN_FLAGS.has(a) && !args[i - 1]?.match(/^--(max-requests|concurrency|output-dir|site)$/));
+if (unknown.length) {
+    console.error(`Unknown option(s): ${unknown.join(', ')}\nRun with --help for usage.`);
+    process.exit(1);
+}
+
+// NOTE: The Claris help index renders link labels via JavaScript, so we must use
+// a real browser here to get human-readable site names for the --pick-site menu.
+async function fetchSites() {
+    const { chromium } = require('playwright');
+    const browser = await chromium.launch();
+    try {
+        const page = await browser.newPage();
+        await page.goto('https://help.claris.com/en/', { waitUntil: 'networkidle' });
+        return await page.$$eval(
+            'a[href*="/en/"][href*="/content/index.html"]',
+            els => els.reduce((acc, el) => {
+                const m = el.getAttribute('href').match(/\/en\/([^/]+)\/content\/index\.html/);
+                if (m && !acc.find(s => s.slug === m[1]))
+                    acc.push({ label: el.textContent.trim(), slug: m[1], url: `https://help.claris.com${el.getAttribute('href')}` });
+                return acc;
+            }, [])
+        );
+    } finally {
+        await browser.close();
+    }
+}
+
+function prompt(question) {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    return new Promise(resolve => rl.question(question, ans => { rl.close(); resolve(ans); }));
+}
+
+// Wipes both the Crawlee request-queue storage and the saved output for a site.
+function clearSite(slug, outDir) {
+    fs.rmSync(path.join(__dirname, 'storage', slug), { recursive: true, force: true });
+    fs.rmSync(outDir, { recursive: true, force: true });
+    console.log(`Cleared storage and output for ${slug}, starting fresh.`);
+}
+
+async function run(slug, startUrl) {
+    const baseUrl = startUrl.replace(/index\.html$/, '');
+    const siteOutDir = path.dirname(urlToFilePath(startUrl, OUTPUT_DIR));
+
+    if (fresh) clearSite(slug, siteOutDir);
+
+    const storageDir = path.join(__dirname, 'storage', slug);
+    fs.mkdirSync(OUTPUT_DIR, { recursive: true });
+    fs.mkdirSync(storageDir, { recursive: true });
+
+    const needsHeader = !fs.existsSync(LOG_FILE) || fs.statSync(LOG_FILE).size === 0;
+    if (needsHeader) fs.writeFileSync(LOG_FILE, 'timestamp,site,pages,duration_sec\n');
+
+    Configuration.getGlobalConfig().set('storageClientOptions', { localDataDirectory: storageDir });
+
+    let pageCount = 0;
+    const startTime = Date.now();
+
+    const crawler = new PlaywrightCrawler({
+        maxConcurrency: concurrency,
+        maxRequestsPerCrawl: maxRequests,
+
+        preNavigationHooks: [
+            async ({ request, page }) => {
+                const htmlFile = urlToFilePath(request.url, OUTPUT_DIR);
+                const txtFile = htmlFile.replace(/\.html$/, '.txt');
+                request.userData.htmlFile = htmlFile;
+                request.userData.txtFile = txtFile;
+                const allExist = (!saveTxt || fs.existsSync(txtFile)) && (!saveHtml || fs.existsSync(htmlFile));
+                if (allExist) {
+                    request.userData.skip = true;
+                    try { await page.route('**', route => route.abort()); } catch { /* page already closing */ }
+                }
+            },
+        ],
+
+        async requestHandler({ request, page, enqueueLinks, log }) {
+            const { htmlFile, txtFile, skip } = request.userData;
+
+            if (skip) {
+                log.info(`Skipped (exists): ${request.url}`);
+                if (saveHtml && fs.existsSync(htmlFile)) {
+                    const saved = fs.readFileSync(htmlFile, 'utf8');
+                    const hrefs = [...saved.matchAll(/href="([^"]+)"/g)].map(m => m[1]);
+                    const abs = hrefs
+                        .map(h => { try { return new URL(h, request.url).href; } catch { return null; } })
+                        .filter(u => u?.startsWith(baseUrl));
+                    if (abs.length) await enqueueLinks({ urls: abs });
+                }
+                return;
+            }
+
+            if (saveTxt) {
+                fs.mkdirSync(path.dirname(txtFile), { recursive: true });
+                fs.writeFileSync(txtFile, await page.innerText('body'), 'utf8');
+            }
+            if (saveHtml) {
+                fs.mkdirSync(path.dirname(htmlFile), { recursive: true });
+                fs.writeFileSync(htmlFile, await page.content(), 'utf8');
+            }
+            pageCount++;
+            log.info(`Saved: ${request.url} → ${saveTxt ? txtFile : htmlFile}`);
+            await enqueueLinks({ globs: [`${baseUrl}**`] });
+        },
+
+        failedRequestHandler({ request, log }) {
+            log.error(`Failed: ${request.url}`);
+        },
+    });
+
+    await crawler.run([startUrl]);
+    await crawler.teardown();
+
+    const duration = ((Date.now() - startTime) / 1000).toFixed(1);
+    if (pageCount > 0)
+        fs.appendFileSync(LOG_FILE, `${new Date().toISOString()},${baseUrl},${pageCount},${duration}\n`);
+    console.log(`\nCrawl complete [${slug}]: ${pageCount} pages in ${duration}s${pageCount > 0 ? ' — logged to crawl-log.csv' : ''}`);
+}
+
+async function main() {
+    let sites = []; // { slug, url }
+
+    if (pickSite) {
+        console.log('Fetching site list...');
+        const allSites = await fetchSites();
+        if (!allSites.length) { console.error('No sites found.'); process.exit(1); }
+        allSites.forEach((s, i) => console.log(`  ${i + 1}. ${s.label}  (${s.slug})`));
+
+        const ans = await prompt(`\nPick sites [e.g. 1, 3, 5-8]: `);
+        const indices = parseSelection(ans, allSites.length);
+        if (!indices) { console.error('Invalid selection.'); process.exit(1); }
+        sites = indices.map(i => allSites[i - 1]);
+
+        const concAns = await prompt(`Concurrency [default ${concurrency}]: `);
+        const concParsed = parseInt(concAns, 10);
+        if (!isNaN(concParsed) && concParsed > 0) concurrency = concParsed;
+
+        const htmlAns = await prompt('Also save as HTML (.html)? [0=no, 1=yes, default 0]: ');
+        if (htmlAns.trim() === '1') saveHtml = true;
+
+        // Build and print the equivalent --site command for cron
+        const slugList = sites.map(s => s.slug).join(',');
+        const extraFlags = [
+            fresh ? '--fresh' : '',
+            saveHtml ? '--html' : '',
+            maxRequests != null ? `--max-requests ${maxRequests}` : '',
+            concurrency !== 5 ? `--concurrency ${concurrency}` : '',
+        ].filter(Boolean).join(' ');
+        console.log(`\nTo run these sites non-interactively (e.g. for cron):`);
+        console.log(`  node ${path.relative(process.cwd(), __filename)} --site ${slugList}${extraFlags ? ' ' + extraFlags : ''}\n`);
+
+        if (!fresh) {
+            const freshAns = await prompt('Fresh crawl? [0=no, 1=yes, default 0]: ');
+            if (freshAns.trim() === '1') fresh = true;
+        }
+
+        console.log(`\nCrawling ${sites.length} site(s): ${sites.map(s => s.slug).join(', ')}`);
+
+    } else if (siteArg) {
+        // --site pro-help,server-help
+        sites = siteArg.split(',').map(slug => slug.trim()).filter(Boolean).map(slug => ({
+            slug,
+            url: `https://help.claris.com/en/${slug}/content/index.html`,
+        }));
+    } else {
+        // default: pro-help
+        sites = [{ slug: 'pro-help', url: 'https://help.claris.com/en/pro-help/content/index.html' }];
+    }
+
+    for (const site of sites) {
+        console.log(`\nCrawling: ${site.url}`);
+        await run(site.slug, site.url);
+    }
+    process.exit(0);
+}
+
+if (require.main === module) main();

@@ -1,0 +1,6 @@
+node_modules/
+output/
+test-output/
+storage/
+crawl-log.csv
+.DS_Store
