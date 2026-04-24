@@ -2,6 +2,11 @@
 
 Downloads any [Claris Help](https://help.claris.com/en/) site to disk using [Crawlee](https://crawlee.dev/) + Playwright.
 
+## Requirements
+
+- [Node.js](https://nodejs.org/) v18+
+- npm
+
 ## Setup
 
 ```bash
