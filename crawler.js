@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
 const { urlToFilePath } = require('./utils');
+const gitHelper = require('./git-helper');
 
 const LOG_FILE = path.join(__dirname, 'crawl-log.csv');
 
@@ -16,6 +17,8 @@ Usage: npm start [-- options]
   --all              Crawl all available Claris help sites (interactive filtering)
   --pick-site        Interactively choose one or more Claris help sites to crawl
   --site SLUG[,...]  Crawl specific site(s) by slug, e.g. --site pro-help,server-help
+  --git-repo PATH    Commit crawled files to git repo and push (requires gh CLI)
+  --git-clean        Delete crawled files after successful commit+push
   --fresh            Wipe each site's storage and output, then start from scratch
   --html             Also save pages as HTML (.html)
   --max-requests N   Stop after N pages (per site)
@@ -70,8 +73,16 @@ let fresh = args.includes('--fresh');
 const pickSite = args.includes('--pick-site');
 const allSites = args.includes('--all');
 const siteArg = getStrArg('--site');
+const gitRepo = getStrArg('--git-repo');
+const gitClean = args.includes('--git-clean');
+
 if (args.includes('--site') && !siteArg) {
     console.error('--site requires a site slug or comma-separated list\nRun with --help for usage.');
+    process.exit(1);
+}
+
+if (args.includes('--git-repo') && !gitRepo) {
+    console.error('--git-repo requires a path\nRun with --help for usage.');
     process.exit(1);
 }
 
@@ -97,7 +108,7 @@ if (outputDirArg !== -1) {
     OUTPUT_DIR = path.join(__dirname, 'output');
 }
 
-const KNOWN_FLAGS = new Set(['--fresh', '--pick-site', '--all', '--site', '--txt', '--html', '--help', '--max-requests', '--concurrency', '--output-dir']);
+const KNOWN_FLAGS = new Set(['--fresh', '--pick-site', '--all', '--site', '--git-repo', '--git-clean', '--txt', '--html', '--help', '--max-requests', '--concurrency', '--output-dir']);
 const unknown = args.filter((a, i) => a.startsWith('--') && !KNOWN_FLAGS.has(a) && !args[i - 1]?.match(/^--(max-requests|concurrency|output-dir|site)$/));
 if (unknown.length) {
     console.error(`Unknown option(s): ${unknown.join(', ')}\nRun with --help for usage.`);
@@ -321,6 +332,56 @@ async function run(slug, startUrl) {
     console.log(`\nCrawl complete [${slug}]: ${pageCount} pages in ${duration}s${pageCount > 0 ? ' — logged to crawl-log.csv' : ''}`);
 }
 
+async function handleGitIntegration(repoPath, gitClean) {
+    try {
+        console.log('\nIntegrating with git...');
+
+        // 1. Initialize repo
+        await gitHelper.initRepo(repoPath);
+
+        // 2. Create commit message with metadata
+        const timestamp = new Date().toISOString();
+        const crawlInfo = `Crawl: ${timestamp}`;
+        const commitMsg = `${crawlInfo}\n\nCrawled files committed.`;
+
+        // 3. Stage files
+        await gitHelper.stageCrawledFiles(repoPath, OUTPUT_DIR, LOG_FILE);
+
+        // 4. Commit
+        const hasChanges = await gitHelper.commit(repoPath, commitMsg);
+        if (!hasChanges) {
+            console.log('No new files to commit');
+            return;
+        }
+
+        // 5. Push if remote exists
+        const hasRemote = await gitHelper.hasRemote(repoPath);
+        if (hasRemote) {
+            try {
+                await gitHelper.push(repoPath, 'master');
+                console.log('✓ Git integration complete (pushed to remote)');
+
+                // 6. Clean up files after successful push (if --git-clean)
+                if (gitClean) {
+                    console.log(`Cleaning up ${OUTPUT_DIR}...`);
+                    fs.rmSync(OUTPUT_DIR, { recursive: true, force: true });
+                    console.log(`Cleaned up crawled files`);
+                }
+            } catch (e) {
+                console.error(`Push failed: ${e.message}`);
+                console.log(`Commit succeeded but push failed. Files remain in ${OUTPUT_DIR}`);
+            }
+        } else {
+            console.log('⚠ No remote configured, commit complete');
+            console.log(`  Files remain in ${OUTPUT_DIR}`);
+        }
+    } catch (e) {
+        console.error(`Git integration failed: ${e.message}`);
+        console.log(`Crawl succeeded but git integration failed.`);
+        process.exit(1);
+    }
+}
+
 async function main() {
     let sites = []; // { slug, url }
 
@@ -347,6 +408,12 @@ async function main() {
         console.log(`\nCrawling: ${site.url}`);
         await run(site.slug, site.url);
     }
+
+    // Git integration (if --git-repo was provided)
+    if (gitRepo) {
+        await handleGitIntegration(gitRepo, gitClean);
+    }
+
     process.exit(0);
 }
 
