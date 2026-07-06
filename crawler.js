@@ -13,6 +13,7 @@ if (args.includes('--help')) {
     console.log(`
 Usage: npm start [-- options]
 
+  --all              Crawl all available Claris help sites (interactive filtering)
   --pick-site        Interactively choose one or more Claris help sites to crawl
   --site SLUG[,...]  Crawl specific site(s) by slug, e.g. --site pro-help,server-help
   --fresh            Wipe each site's storage and output, then start from scratch
@@ -67,11 +68,17 @@ function parseSelection(input, max) {
 
 let fresh = args.includes('--fresh');
 const pickSite = args.includes('--pick-site');
+const allSites = args.includes('--all');
 const siteArg = getStrArg('--site');
 if (args.includes('--site') && !siteArg) {
     console.error('--site requires a site slug or comma-separated list\nRun with --help for usage.');
     process.exit(1);
 }
+
+// Non-interactive mode: if --all or --pick-site is used WITH other flags (--concurrency, --html, --fresh)
+const hasConfigFlags = args.includes('--concurrency') || args.includes('--html') || args.includes('--fresh');
+const nonInteractive = (allSites || pickSite) && hasConfigFlags;
+
 let saveTxt = true;
 let saveHtml = args.includes('--html');
 if (args.includes('--txt')) saveTxt = true;
@@ -90,7 +97,7 @@ if (outputDirArg !== -1) {
     OUTPUT_DIR = path.join(__dirname, 'output');
 }
 
-const KNOWN_FLAGS = new Set(['--fresh', '--pick-site', '--site', '--txt', '--html', '--help', '--max-requests', '--concurrency', '--output-dir']);
+const KNOWN_FLAGS = new Set(['--fresh', '--pick-site', '--all', '--site', '--txt', '--html', '--help', '--max-requests', '--concurrency', '--output-dir']);
 const unknown = args.filter((a, i) => a.startsWith('--') && !KNOWN_FLAGS.has(a) && !args[i - 1]?.match(/^--(max-requests|concurrency|output-dir|site)$/));
 if (unknown.length) {
     console.error(`Unknown option(s): ${unknown.join(', ')}\nRun with --help for usage.`);
@@ -126,6 +133,75 @@ async function fetchSites() {
 function prompt(question) {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
     return new Promise(resolve => rl.question(question, ans => { rl.close(); resolve(ans); }));
+}
+
+async function handleAllSites(nonInteractive) {
+    console.log('Fetching site list...');
+    let allSites;
+    try {
+        allSites = await fetchSites();
+    } catch (e) {
+        console.error(`Could not fetch site list: ${e.message}`);
+        console.error('Check your network connection and try again.');
+        process.exit(1);
+    }
+
+    if (!allSites.length) {
+        console.error('No sites found.');
+        process.exit(1);
+    }
+
+    if (nonInteractive) {
+        // Non-interactive: use all sites (default)
+        console.log(`Using all ${allSites.length} sites (non-interactive mode)`);
+        return allSites;
+    }
+
+    // Interactive: show all sites and ask user to filter
+    console.log(`\nAvailable Claris help sites:`);
+    allSites.forEach((s, i) => console.log(`  ${i + 1}. ${s.label}  (${s.slug})`));
+
+    const ans = await prompt(`\nPick sites [e.g. 1, 3, 5-8]: `);
+    const indices = parseSelection(ans, allSites.length);
+    if (!indices) {
+        console.error('Invalid selection.');
+        process.exit(1);
+    }
+
+    const selectedSites = indices.map(i => allSites[i - 1]);
+
+    // Ask for concurrency if not provided via flag
+    if (!args.includes('--concurrency')) {
+        const concAns = await prompt(`Concurrency [default ${concurrency}]: `);
+        const concParsed = parseInt(concAns, 10);
+        if (!isNaN(concParsed) && concParsed > 0) concurrency = concParsed;
+    }
+
+    // Ask for HTML format if not provided via flag
+    if (!args.includes('--html')) {
+        const htmlAns = await prompt('Also save as HTML (.html)? [0=no, 1=yes, default 0]: ');
+        if (htmlAns.trim() === '1') saveHtml = true;
+    }
+
+    // Generate and print the equivalent cron command
+    const slugList = selectedSites.map(s => s.slug).join(',');
+    const extraFlags = [
+        fresh ? '--fresh' : '',
+        saveHtml ? '--html' : '',
+        maxRequests != null ? `--max-requests ${maxRequests}` : '',
+        concurrency !== 5 ? `--concurrency ${concurrency}` : '',
+    ].filter(Boolean).join(' ');
+    console.log(`\nTo run these sites non-interactively (e.g. for cron):`);
+    console.log(`  node ${path.relative(process.cwd(), __filename)} --site ${slugList}${extraFlags ? ' ' + extraFlags : ''}\n`);
+
+    // Ask about fresh crawl
+    if (!args.includes('--fresh')) {
+        const freshAns = await prompt('Fresh crawl? [0=no, 1=yes, default 0]: ');
+        if (freshAns.trim() === '1') fresh = true;
+    }
+
+    console.log(`\nCrawling ${selectedSites.length} site(s): ${selectedSites.map(s => s.slug).join(', ')}`);
+    return selectedSites;
 }
 
 function isValidSlug(slug) {
@@ -248,48 +324,13 @@ async function run(slug, startUrl) {
 async function main() {
     let sites = []; // { slug, url }
 
-    if (pickSite) {
-        console.log('Fetching site list...');
-        let allSites;
-        try {
-            allSites = await fetchSites();
-        } catch (e) {
-            console.error(`Could not fetch site list: ${e.message}`);
-            console.error('Check your network connection and try again.');
-            process.exit(1);
-        }
-        if (!allSites.length) { console.error('No sites found.'); process.exit(1); }
-        allSites.forEach((s, i) => console.log(`  ${i + 1}. ${s.label}  (${s.slug})`));
+    if (allSites) {
+        const selectedSites = await handleAllSites(nonInteractive);
+        sites = selectedSites.map(s => ({ slug: s.slug, url: s.url }));
 
-        const ans = await prompt(`\nPick sites [e.g. 1, 3, 5-8]: `);
-        const indices = parseSelection(ans, allSites.length);
-        if (!indices) { console.error('Invalid selection.'); process.exit(1); }
-        sites = indices.map(i => allSites[i - 1]);
-
-        const concAns = await prompt(`Concurrency [default ${concurrency}]: `);
-        const concParsed = parseInt(concAns, 10);
-        if (!isNaN(concParsed) && concParsed > 0) concurrency = concParsed;
-
-        const htmlAns = await prompt('Also save as HTML (.html)? [0=no, 1=yes, default 0]: ');
-        if (htmlAns.trim() === '1') saveHtml = true;
-
-        // Build and print the equivalent --site command for cron
-        const slugList = sites.map(s => s.slug).join(',');
-        const extraFlags = [
-            fresh ? '--fresh' : '',
-            saveHtml ? '--html' : '',
-            maxRequests != null ? `--max-requests ${maxRequests}` : '',
-            concurrency !== 5 ? `--concurrency ${concurrency}` : '',
-        ].filter(Boolean).join(' ');
-        console.log(`\nTo run these sites non-interactively (e.g. for cron):`);
-        console.log(`  node ${path.relative(process.cwd(), __filename)} --site ${slugList}${extraFlags ? ' ' + extraFlags : ''}\n`);
-
-        if (!fresh) {
-            const freshAns = await prompt('Fresh crawl? [0=no, 1=yes, default 0]: ');
-            if (freshAns.trim() === '1') fresh = true;
-        }
-
-        console.log(`\nCrawling ${sites.length} site(s): ${sites.map(s => s.slug).join(', ')}`);
+    } else if (pickSite) {
+        const selectedSites = await handleAllSites(nonInteractive);
+        sites = selectedSites.map(s => ({ slug: s.slug, url: s.url }));
 
     } else if (siteArg) {
         // --site pro-help,server-help
