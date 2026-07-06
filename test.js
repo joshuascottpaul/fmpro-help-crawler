@@ -43,7 +43,14 @@ assert('mirrors URL path under output/',
 
 async function main() {
     console.log('\nfetchSites:');
-    const sites = await fetchSites();
+    let sites;
+    try {
+        sites = await fetchSites();
+    } catch (e) {
+        console.error(`  ✗ Network error: ${e.message}`);
+        console.log(`\n${passed} passed, ${failed + 1} failed`);
+        process.exit(1);
+    }
     assert('returns array', Array.isArray(sites));
     assert('finds pro-help', sites.some(s => s.slug === 'pro-help'));
     assert('each site has slug and url', sites.every(s => s.slug && s.url));

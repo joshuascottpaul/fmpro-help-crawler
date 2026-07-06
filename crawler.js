@@ -45,7 +45,10 @@ function getIntArg(name, fallback) {
 
 function getStrArg(name) {
     const i = args.indexOf(name);
-    return i === -1 ? null : args[i + 1] ?? null;
+    if (i === -1 || i === args.length - 1) return null;
+    const val = args[i + 1];
+    if (val?.startsWith('--')) return null;
+    return val ?? null;
 }
 
 // Parse "1,2,4-6" into [1,2,4,5,6] (1-based)
@@ -65,13 +68,27 @@ function parseSelection(input, max) {
 let fresh = args.includes('--fresh');
 const pickSite = args.includes('--pick-site');
 const siteArg = getStrArg('--site');
+if (args.includes('--site') && !siteArg) {
+    console.error('--site requires a site slug or comma-separated list\nRun with --help for usage.');
+    process.exit(1);
+}
 let saveTxt = true;
 let saveHtml = args.includes('--html');
 if (args.includes('--txt')) saveTxt = true;
 const maxRequests = getIntArg('--max-requests', undefined);
 let concurrency = getIntArg('--concurrency', 5);
 const outputDirArg = args.indexOf('--output-dir');
-const OUTPUT_DIR = outputDirArg !== -1 ? path.resolve(args[outputDirArg + 1]) : path.join(__dirname, 'output');
+let OUTPUT_DIR;
+if (outputDirArg !== -1) {
+    const dirVal = args[outputDirArg + 1];
+    if (!dirVal || dirVal.startsWith('--')) {
+        console.error('--output-dir requires a directory path');
+        process.exit(1);
+    }
+    OUTPUT_DIR = path.resolve(dirVal);
+} else {
+    OUTPUT_DIR = path.join(__dirname, 'output');
+}
 
 const KNOWN_FLAGS = new Set(['--fresh', '--pick-site', '--site', '--txt', '--html', '--help', '--max-requests', '--concurrency', '--output-dir']);
 const unknown = args.filter((a, i) => a.startsWith('--') && !KNOWN_FLAGS.has(a) && !args[i - 1]?.match(/^--(max-requests|concurrency|output-dir|site)$/));
@@ -84,10 +101,11 @@ if (unknown.length) {
 // a real browser here to get human-readable site names for the --pick-site menu.
 async function fetchSites() {
     const { chromium } = require('playwright');
-    const browser = await chromium.launch();
+    let browser;
     try {
+        browser = await chromium.launch();
         const page = await browser.newPage();
-        await page.goto('https://help.claris.com/en/', { waitUntil: 'networkidle' });
+        await page.goto('https://help.claris.com/en/', { waitUntil: 'networkidle', timeout: 30000 });
         return await page.$$eval(
             'a[href*="/en/"][href*="/content/index.html"]',
             els => els.reduce((acc, el) => {
@@ -97,14 +115,21 @@ async function fetchSites() {
                 return acc;
             }, [])
         );
+    } catch (e) {
+        console.error(`Failed to fetch Claris help index: ${e.message}`);
+        throw e;
     } finally {
-        await browser.close();
+        if (browser) await browser.close();
     }
 }
 
 function prompt(question) {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
     return new Promise(resolve => rl.question(question, ans => { rl.close(); resolve(ans); }));
+}
+
+function isValidSlug(slug) {
+    return /^[a-z0-9-]+$/.test(slug);
 }
 
 // Wipes both the Crawlee request-queue storage and the saved output for a site.
@@ -115,6 +140,11 @@ function clearSite(slug, outDir) {
 }
 
 async function run(slug, startUrl) {
+    if (!isValidSlug(slug)) {
+        console.error(`Invalid slug: ${slug}. Must contain only lowercase letters, numbers, and hyphens.`);
+        process.exit(1);
+    }
+
     const baseUrl = startUrl.replace(/index\.html$/, '');
     const siteOutDir = path.dirname(urlToFilePath(startUrl, OUTPUT_DIR));
 
@@ -145,7 +175,15 @@ async function run(slug, startUrl) {
                 const allExist = (!saveTxt || fs.existsSync(txtFile)) && (!saveHtml || fs.existsSync(htmlFile));
                 if (allExist) {
                     request.userData.skip = true;
-                    try { await page.route('**', route => route.abort()); } catch { /* page already closing */ }
+                    if (!page.isClosed()) {
+                        try {
+                            await page.route('**', route => route.abort());
+                        } catch (e) {
+                            if (!e.message?.includes('Target page, context or browser has been closed')) {
+                                log.debug(`page.route abort failed: ${e.message}`);
+                            }
+                        }
+                    }
                 }
             },
         ],
@@ -166,16 +204,27 @@ async function run(slug, startUrl) {
                 return;
             }
 
-            if (saveTxt) {
-                fs.mkdirSync(path.dirname(txtFile), { recursive: true });
-                fs.writeFileSync(txtFile, await page.innerText('body'), 'utf8');
+            try {
+                if (saveTxt) {
+                    fs.mkdirSync(path.dirname(txtFile), { recursive: true });
+                    let text;
+                    try {
+                        text = await page.innerText('body');
+                    } catch {
+                        text = await page.innerText();
+                    }
+                    fs.writeFileSync(txtFile, text, 'utf8');
+                }
+                if (saveHtml) {
+                    fs.mkdirSync(path.dirname(htmlFile), { recursive: true });
+                    fs.writeFileSync(htmlFile, await page.content(), 'utf8');
+                }
+                pageCount++;
+                log.info(`Saved: ${request.url} → ${saveTxt ? txtFile : htmlFile}`);
+            } catch (e) {
+                log.error(`Failed to save ${request.url}: ${e.message}`);
+                throw e;
             }
-            if (saveHtml) {
-                fs.mkdirSync(path.dirname(htmlFile), { recursive: true });
-                fs.writeFileSync(htmlFile, await page.content(), 'utf8');
-            }
-            pageCount++;
-            log.info(`Saved: ${request.url} → ${saveTxt ? txtFile : htmlFile}`);
             await enqueueLinks({ globs: [`${baseUrl}**`] });
         },
 
@@ -188,8 +237,11 @@ async function run(slug, startUrl) {
     await crawler.teardown();
 
     const duration = ((Date.now() - startTime) / 1000).toFixed(1);
-    if (pageCount > 0)
-        fs.appendFileSync(LOG_FILE, `${new Date().toISOString()},${baseUrl},${pageCount},${duration}\n`);
+    if (pageCount > 0) {
+        const escaped = baseUrl.includes('"') ? baseUrl.replace(/"/g, '""') : baseUrl;
+        const quoted = baseUrl.includes(',') || baseUrl.includes('"') ? `"${escaped}"` : baseUrl;
+        fs.appendFileSync(LOG_FILE, `${new Date().toISOString()},${quoted},${pageCount},${duration}\n`);
+    }
     console.log(`\nCrawl complete [${slug}]: ${pageCount} pages in ${duration}s${pageCount > 0 ? ' — logged to crawl-log.csv' : ''}`);
 }
 
@@ -198,7 +250,14 @@ async function main() {
 
     if (pickSite) {
         console.log('Fetching site list...');
-        const allSites = await fetchSites();
+        let allSites;
+        try {
+            allSites = await fetchSites();
+        } catch (e) {
+            console.error(`Could not fetch site list: ${e.message}`);
+            console.error('Check your network connection and try again.');
+            process.exit(1);
+        }
         if (!allSites.length) { console.error('No sites found.'); process.exit(1); }
         allSites.forEach((s, i) => console.log(`  ${i + 1}. ${s.label}  (${s.slug})`));
 
